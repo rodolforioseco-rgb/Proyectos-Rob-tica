@@ -1,1 +1,206 @@
+import cv2
+import cv2.aruco as aruco
+import numpy as np
+import pygame
+import serial
+import random
+import time
 
+# CONFIGURACION
+ANCHO = 1280
+ALTO = 720
+TAM_ARUCO = 2.4
+NUM_PATOS = 3
+TIEMPO_PARTIDA = 60
+COM_PORT = "COM6"
+
+# POSICIONES REALES
+ARUCOS = {
+    0:(0.0,0.0),
+    4:(20.3,0.0),
+    2:(40.6,0.0),
+    5:(0.0,10.25),
+    6:(40.6,10.25),
+    1:(0.0,20.5),
+    7:(20.3,20.5),
+    3:(40.6,20.5) }
+
+# SERIAL
+try:
+    arduino = serial.Serial( COM_PORT, 115200, timeout=0 )
+    print("Arduino conectado")
+
+except:
+    arduino = None
+    print("Arduino no conectado")
+
+# FUNCION ARUCO
+def esquinas_reales(cx, cy):
+    mitad = TAM_ARUCO / 2
+    return [
+        [cx-mitad, cy-mitad],
+        [cx+mitad, cy-mitad],
+        [cx+mitad, cy+mitad],
+        [cx-mitad, cy+mitad]
+    ]
+
+# OPENCV
+cap = cv2.VideoCapture(0)
+aruco_dict = aruco.getPredefinedDictionary( aruco.DICT_4X4_50 )
+detector = aruco.ArucoDetector( aruco_dict )
+
+# PYGAME
+pygame.init()
+pantalla = pygame.display.set_mode( (ANCHO,ALTO) )
+pygame.display.set_caption( "Duck Hunter" )
+reloj = pygame.time.Clock()
+fuente = pygame.font.SysFont( "Arial", 30 )
+fuente_grande = pygame.font.SysFont( "Arial", 80 )
+
+# PATO
+img_pato = pygame.image.load( "pato.png" )
+img_pato = pygame.transform.scale( img_pato, (100,100) )
+
+# CLASE PATO
+class Pato:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.x = random.randint( 150, ANCHO - 200 )
+        self.y = random.randint( 100,  ALTO - 250 )
+        self.vx = random.choice( [-6,-5,-4,4,5,6] )
+    def mover(self):
+        self.x += self.vx
+        if self.x < -120:
+            self.x = ANCHO + 120
+        if self.x > ANCHO + 120:
+            self.x = -120
+    def rect(self):
+        return pygame.Rect( int(self.x), int(self.y), 100, 100 )
+
+# PATOS
+patos = []
+for _ in range(NUM_PATOS):
+    patos.append( Pato() )
+
+# VARIABLES
+mira_x = ANCHO // 2
+mira_y = ALTO // 2
+puntos = 0
+inicio = time.time()
+game_over = False
+
+# GAME LOOP
+while True:
+    # EVENTOS
+    for evento in pygame.event.get():
+        if evento.type == pygame.QUIT:
+            cap.release()
+            pygame.quit()
+            quit()
+
+        if evento.type == pygame.KEYDOWN:
+            if evento.key == pygame.K_ESCAPE:
+                cap.release()
+                pygame.quit()
+                quit()
+
+    # TIEMPO
+    restante = TIEMPO_PARTIDA - int( time.time() - inicio )
+    if restante <= 0:  game_over = True
+
+    # CAMARA
+    ret, frame = cap.read()
+    if ret:
+        corners, ids, _ = detector.detectMarkers( frame )
+        puntos_imagen = []
+        puntos_reales = []
+
+        if ids is not None:
+            ids = ids.flatten()
+            for marker_corners, marker_id in zip( corners, ids ):
+                if marker_id not in ARUCOS:  continue
+                cx, cy = ARUCOS[ marker_id ]
+                reales = esquinas_reales( cx, cy )
+                imagen = marker_corners[0]
+
+                for p_real, p_img in zip( reales, imagen ):
+                    puntos_reales.append( p_real )
+                    puntos_imagen.append( p_img  )
+
+            if len(puntos_imagen) >= 8:
+                puntos_imagen = np.array( puntos_imagen, dtype=np.float32 )
+                puntos_reales = np.array( puntos_reales, dtype=np.float32 )
+                H, _ = cv2.findHomography( puntos_imagen, puntos_reales  )
+                if H is not None:
+                    h,w = frame.shape[:2]
+                    centro = np.array( [[[w/2,h/2]]], dtype=np.float32 )
+                    punto = cv2.perspectiveTransform( centro, H )
+                    x_real = punto[0][0][0]
+                    y_real = punto[0][0][1]
+                    x_pantalla = ( x_real/40.6 ) * ANCHO
+                    y_pantalla = ( y_real/20.5 ) * ALTO
+                    x_pantalla = max( 0, min( ANCHO, x_pantalla ) )
+                    y_pantalla = max( 0, min( ALTO,  y_pantalla ) )
+                    mira_x = ( mira_x*0.8 + x_pantalla*0.2 )
+                    mira_y = ( mira_y*0.8 + y_pantalla*0.2 )
+
+    # DISPARO
+    disparo = False
+    if arduino:
+        try:
+            if arduino.in_waiting:
+                dato = (
+                    arduino.readline()
+                    .decode( errors="ignore" )
+                    .strip()
+                )
+                if dato == "FIRE": disparo = True
+        except: pass
+
+    # IMPACTOS
+    if disparo and not game_over:
+        mx = int(mira_x)
+        my = int(mira_y)
+        for pato in patos:
+            if pato.rect().collidepoint( mx, my ):
+                puntos += 1
+                pato.reset()
+                print("ACIERTO", puntos )
+
+    # MOVER PATOS
+    if not game_over:
+        for pato in patos: pato.mover()
+
+    # DIBUJAR
+    pantalla.fill( (120,190,255) )
+    pygame.draw.rect( pantalla, (40,180,40), ( 0, ALTO-90, ANCHO, 90 ))
+
+    # Patos
+    for pato in patos: pantalla.blit( img_pato, ( int(pato.x), int(pato.y) ) )
+
+    # Mira
+    pygame.draw.circle( pantalla, (255,0,0), ( int(mira_x), int(mira_y) ), 20, 3 )
+    pygame.draw.line( pantalla, (255,0,0), ( int(mira_x)-30, int(mira_y) ),( int(mira_x)+30, int(mira_y) ), 2 )
+    pygame.draw.line( pantalla, (255,0,0), ( int(mira_x), int(mira_y)-30 ),( int(mira_x), int(mira_y)+30 ), 2 )
+
+    # Texto
+    pantalla.blit( fuente.render( f"Puntos: {puntos}", True, (255,255,255)), (20,20) )
+    pantalla.blit( fuente.render( f"Tiempo: {max(0,restante)}", True, (255,255,0) ), (20,60) )
+    pantalla.blit( fuente.render( f"X:{int(mira_x)} Y:{int(mira_y)}", True, (255,255,255)), (20,100))
+
+    # Webcam pequeña
+    if ret:
+        mini = cv2.resize( frame, (320,240) )
+        mini = cv2.cvtColor( mini, cv2.COLOR_BGR2RGB )
+        mini = pygame.surfarray.make_surface( np.rot90(mini) )
+        pantalla.blit( mini, ( ANCHO - 330, 10 ) )
+
+    # Game Over
+    if game_over:
+        txt = fuente_grande.render( "GAME OVER", True, (255,255,255) )
+        pantalla.blit( txt, ( ANCHO//2 - txt.get_width()//2, ALTO//2 - 40 ) )
+
+    pygame.display.flip()
+    reloj.tick(60)
