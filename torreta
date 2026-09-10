@@ -1,0 +1,138 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_PWMServoDriver.h>
+#include <math.h>
+
+// OLED SPI (según diagrama: D0=10, D1=9, RES=13, DC=11, CS=12)
+#define OLED_MOSI   9
+#define OLED_CLK   10
+#define OLED_DC    11
+#define OLED_CS    12
+#define OLED_RESET 13
+Adafruit_SSD1306 display(128, 64, OLED_MOSI, OLED_CLK, OLED_DC, OLED_RESET, OLED_CS);
+
+// Controlador Servos PCA9685 (I2C: SDA=20, SCL=21 en Mega)
+Adafruit_PWMServoDriver pca = Adafruit_PWMServoDriver(0x40);
+
+// Sensor HC-SR04
+const int TRIG_PIN = 6;
+const int ECHO_PIN = 7;
+
+// Motores de lanzamiento (pines directos o driver en Mega)
+const int MOT1_A = 2, MOT1_B = 3;
+const int MOT2_A = 4, MOT2_B = 5;
+
+// Parámetros físicos (unidades en metros y m/s)
+const float X2 = 0.15, Y2 = 0.0, Z2 = 0.05; // Posición torreta (x2, y2, z2)
+const float E_ALT = 0.05;                   // Altura sensor (z1 = e)
+const float V_PROY = 15.0;                  // Velocidad del proyectil V (m/s)
+const float G = 9.81;
+
+// Canales PCA9685
+#define CH_SERVO1 0 // Giro radar
+#define CH_SERVO2 1 // Giro Z torreta
+#define CH_SERVO3 2 // Elevación Y torreta
+#define CH_SERVO4 3 // Alimentador
+
+void setServoAngle(uint8_t channel, float angle) {
+  angle = constrain(angle, 0.0, 180.0);
+  int pulse = map((int)angle, 0, 180, 102, 512); // Pulsos para 50Hz (0.5ms a 2.5ms)
+  pca.setPWM(channel, 0, pulse);
+}
+
+float medirDistancia() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  long duracion = pulseIn(ECHO_PIN, HIGH, 25000);
+  if (duracion == 0) return 0.0;
+  return (duracion * 0.0343) / 2.0 / 100.0; // Distancia en metros
+}
+
+void apuntarYDisparar(float d, float anguloRadarRad) {
+  // Coordenadas objetivo
+  float xt = d * cos(anguloRadarRad);
+  float yt = d * sin(anguloRadarRad);
+  float zt = E_ALT;
+
+  // Vector relativo torreta-objetivo
+  float dx = xt - X2;
+  float dy = yt - Y2;
+  float dz = zt - Z2;
+  float dh = sqrt(dx * dx + dy * dy);
+
+  // Ángulo azimut (Servo 2)
+  float azDeg = atan2(dy, dx) * 180.0 / M_PI;
+  if (azDeg < 0) azDeg += 180.0; // Ajustar a rango del servo
+
+  // Ángulo elevación balística (Servo 3)
+  float v2 = V_PROY * V_PROY;
+  float raiz = v2 * v2 - G * (G * dh * dh + 2.0 * dz * v2);
+  float elDeg = 45.0; // Valor seguro por defecto si queda fuera de rango
+  if (raiz >= 0) {
+    float thetaEl = atan((v2 - sqrt(raiz)) / (G * dh));
+    elDeg = thetaEl * 180.0 / M_PI;
+  }
+  elDeg = constrain(elDeg + 90.0, 0.0, 180.0); // Calibrar offset mecánico
+
+  // Posicionar servos torreta
+  setServoAngle(CH_SERVO2, azDeg);
+  setServoAngle(CH_SERVO3, elDeg);
+  delay(400);
+
+  // Secuencia de disparo: encender motores de tracción
+  analogWrite(MOT1_A, 255); digitalWrite(MOT1_B, LOW);
+  analogWrite(MOT2_A, 255); digitalWrite(MOT2_B, LOW);
+  delay(500);
+
+  // Alimentar bala (Servo 4)
+  setServoAngle(CH_SERVO4, 90);
+  delay(250);
+  setServoAngle(CH_SERVO4, 0);
+  delay(250);
+
+  // Apagar motores
+  analogWrite(MOT1_A, 0);
+  analogWrite(MOT2_A, 0);
+}
+
+void setup() {
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(MOT1_A, OUTPUT); pinMode(MOT1_B, OUTPUT);
+  pinMode(MOT2_A, OUTPUT); pinMode(MOT2_B, OUTPUT);
+
+  display.begin(SSD1306_SWITCHCAPVCC);
+  display.clearDisplay();
+  display.display();
+
+  pca.begin();
+  pca.setPWMFreq(50);
+}
+
+void loop() {
+  for (int ang = 15; ang <= 165; ang += 5) {
+    setServoAngle(CH_SERVO1, ang);
+    delay(40);
+    float d = medirDistancia();
+
+    // Actualizar OLED
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.print("Ang: "); display.print(ang);
+    display.print(" Dist: "); display.print(d, 2); display.print("m");
+    display.drawLine(64, 63, 64 + 50 * cos(ang * M_PI / 180.0), 63 - 50 * sin(ang * M_PI / 180.0), SSD1306_WHITE);
+    display.display();
+
+    // Detección válida entre 10 cm y 2 m
+    if (d > 0.10 && d < 2.0) {
+      apuntarYDisparar(d, ang * M_PI / 180.0);
+      delay(1000);
+    }
+  }
+}
